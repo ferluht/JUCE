@@ -547,13 +547,34 @@ private:
             if (deviceId != -1)
                 builder.setDeviceId (deviceId);
 
+            // Patched (not stock JUCE): this device's AAudio backend has proven
+            // unreliable end to end -- Exclusive mode opened a "zombie" stream
+            // that never called back at all, and even after forcing Shared +
+            // PerformanceMode::None (to dodge the silent MMAP path) real audio
+            // played but with both dropouts and crackle despite plenty of CPU
+            // headroom (26ms/callback for a handful of oscillators). Forcing
+            // the older OpenSL ES backend instead sidesteps AAudio entirely on
+            // this hardware.
+            builder.setAudioApi (oboe::AudioApi::OpenSLES);
+
             // Note: letting OS to choose the buffer capacity & frames per callback.
             builder.setDirection (direction);
             builder.setSharingMode (sharingMode);
             builder.setChannelCount (channelCount);
             builder.setFormat (format);
             builder.setSampleRate (newSampleRate);
+            // OpenSL ES has no MMAP path, so LowLatency here just requests a
+            // dedicated fast-mixer track/thread, not the AAudio MMAP mode that
+            // was silent on this device.
             builder.setPerformanceMode (oboe::PerformanceMode::LowLatency);
+
+            // Patched (not stock JUCE): pin a fixed callback size (confirmed via
+            // logcat that leaving this unspecified under AAudio's legacy path
+            // produced wildly varying info.numSamples -- 638, 644, 960, even 6 --
+            // which caused audible stutter). Oboe smooths this out internally
+            // via its own ring buffer instead of passing raw variability through.
+            if (newBufferSize > 0)
+                builder.setFramesPerDataCallback (newBufferSize);
 
            #if JUCE_USE_ANDROID_OBOE_STABILIZED_CALLBACK
             if (newCallback != nullptr)
@@ -702,9 +723,18 @@ private:
 
         void openStreams()
         {
+            // Patched (not stock JUCE): on at least one real device
+            // (Samsung/Qualcomm chipset), an Exclusive-mode output stream
+            // reports success (audioDeviceAboutToStart fires, isPlaying()
+            // is true) but never actually delivers a single real IO
+            // callback -- a "zombie" stream, confirmed via logcat (an
+            // AAUDIO_ERROR_DISCONNECTED event fires internally right after
+            // open, and whatever recovery path Oboe takes leaves a stream
+            // that looks alive but is functionally dead). Requesting
+            // Shared mode directly sidesteps that broken path entirely.
             outputStream = std::make_unique<OboeStream> (outputDeviceId,
                                                          oboe::Direction::Output,
-                                                         oboe::SharingMode::Exclusive,
+                                                         oboe::SharingMode::Shared,
                                                          numOutputChannels,
                                                          streamFormat,
                                                          sampleRate,
